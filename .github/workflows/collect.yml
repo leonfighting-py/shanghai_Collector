@@ -1,9 +1,9 @@
 name: Collect Events
 
 on:
-  push:
-    branches: ["verify/collector-recovery-20261204"]
-    paths: [".github/workflows/collect.yml"]
+  schedule:
+    - cron: "0 1 */2 * *"
+  workflow_dispatch:
 
 jobs:
   collect:
@@ -27,8 +27,6 @@ jobs:
           npm config set registry https://registry.npmmirror.com
 
       - uses: actions/checkout@v4
-        with:
-          ref: 6d26ddb58f95f61c05e610626499482a09160435
 
       # 境内 runner 直连 nodejs.org 极慢，setup-node 也常超时；
       # 改为自适配：优先用系统已装的 node 24，缺失则从 npmmirror 下载解压。
