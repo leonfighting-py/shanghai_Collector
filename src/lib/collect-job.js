@@ -6,6 +6,7 @@ import { enrichEventsForPublish, getEventEnrichmentConfig } from "./event-enrich
 import { backfillEventFacets } from "./facet-backfill.js";
 import { backfillFacetsWithLlm, getFacetLlmConfig } from "./facet-llm.js";
 import { backfillEventImages } from "./image-backfill.js";
+import { buildIssueSnapshot, saveIssue } from "./issues.js";
 import { loadOffshoreEvents } from "./offshore-events.js";
 import { isRelevantPerformance } from "./parsers/shared.js";
 import { resetLlmBudget, getLlmBudgetUsage } from "./siliconflow.js";
