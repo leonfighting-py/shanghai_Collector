@@ -10,7 +10,7 @@
 // 幂等，重复执行没有副作用；后续工作包新增的 DDL 必须保持这个性质。
 //
 // 用法：node scripts/migrate.mjs（package.json 里的 npm run migrate 会自动 --env-file=.env）
-import { ensureSchema } from "../src/lib/repository.js";
+import { ensureSchema, refreshEventSnapshots } from "../src/lib/repository.js";
 import { runQuery } from "../src/lib/db-pool.js";
 
 // 没有连接串时以非零码退出：迁移脚本的职责就是"确保库结构就绪"，
@@ -59,6 +59,8 @@ if (missing.length > 0) {
 }
 
 console.log(`[migrate] 完成。public 下共 ${tables.length} 张表：${tables.join(", ")}`);
+
+await refreshEventSnapshots();
 
 // 显式关掉本地连接池，让进程干净退出（读路径的 runQuery 会缓存池，不关会挂着）
 await runQuery.localPool?.end().catch(() => {});

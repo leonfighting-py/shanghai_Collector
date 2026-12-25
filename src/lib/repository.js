@@ -1,6 +1,7 @@
 import { getDatabaseConfig, runQuery, runTransaction } from "./db-pool.js";
 import { dedupeEvents } from "./dedupe.js";
 import { filterPublishableEvents, isInDateRange, mergeDuplicateEvents, toShanghaiDayWindow } from "./events.js";
+import { SNAPSHOT_SCHEMA, readSnapshot, warmSnapshots } from "./event-snapshots.js";
 import { SAMPLE_EVENTS } from "./sample-events.js";
 
 export function buildSchemaSql() {
@@ -278,7 +279,7 @@ export function buildEventUpsertParams(event, rawEventIds, dedupeProvider) {
  */
 export async function ensureSchema({ lockTimeoutMs } = {}) {
   if (!process.env.DATABASE_URL) return;
-  const statements = [buildSchemaSql(), EVENTS_ADD_COLUMNS_SQL];
+  const statements = [buildSchemaSql(), EVENTS_ADD_COLUMNS_SQL, SNAPSHOT_SCHEMA];
   if (!lockTimeoutMs) {
     for (const sql of statements) await query(sql);
     await grantReaderOnNewTables();
@@ -300,6 +301,8 @@ const READER_TABLES = ["events", "issues"];
 async function grantReaderOnNewTables() {
   const role = await query("select 1 from pg_roles where rolname = $1", [READER_ROLE]);
   if (role.rowCount === 0) return;
+  await query(`grant usage on schema collector_cache to ${READER_ROLE}`);
+  await query(`grant select on collector_cache.windows to ${READER_ROLE}`);
   for (const table of READER_TABLES) {
     await query(`grant select on ${table} to ${READER_ROLE}`);
   }
@@ -394,11 +397,36 @@ export async function insertRawEvents(events, { runId = null } = {}) {
   return { inserted: events.length, dryRun: false, rawEventIds };
 }
 
+async function prepareEvents(rows) {
+  const { events } = await dedupeEvents(rows.map(rowToEvent));
+  return events;
+}
+
+export async function refreshEventSnapshots() {
+  await warmSnapshots({
+    query, where: buildEventWindowWhereSql("$1", "$2"),
+    columns: EVENT_SELECT_COLUMNS, prepare: prepareEvents,
+  });
+}
+
 export async function listEvents({ week, category, search } = {}) {
   const { startDate, endDate } = toShanghaiDayWindow(week || new Date());
 
   if (!getDatabaseConfig()) {
     return applyFilters(SAMPLE_EVENTS, { startDate, endDate, category, search });
+  }
+
+  // SQL applies search/category before dedupe. Preserve that ordering and
+  // never derive filtered results from a merged snapshot.
+  if (!category && !search) {
+    try {
+      const cached = await readSnapshot(query, { startDate, endDate }, buildEventWindowWhereSql("$2", "$3"));
+      if (cached) return cached;
+    } catch (error) {
+      // Allow a rolling deploy against a database without the optional cache.
+      if (!["42P01", "3F000", "42501"].includes(error.code)) throw error;
+      console.warn("[events] snapshot unavailable", error.code);
+    }
   }
 
   // 读路径不执行 DDL：建表仅由采集/清理任务负责，读账号无需 CREATE/ALTER 权限
@@ -425,13 +453,12 @@ export async function listEvents({ week, category, search } = {}) {
       select ${EVENT_SELECT_COLUMNS}
       from events
       where ${filters.join(" and ")}
-      order by start_time asc, title asc
+      order by start_time asc, title asc, id asc
     `,
     params,
   );
 
-  const { events: deduped } = await dedupeEvents(result.rows.map(rowToEvent));
-  return deduped;
+  return prepareEvents(result.rows);
 }
 
 export async function publishEvents(events, { week = new Date(), rawEventIds = [], dedupeProvider = "rules" } = {}) {
@@ -466,6 +493,8 @@ export async function replaceWeekEvents(events, { week = new Date(), rawEventIds
   ];
 
   await runTransaction(statements);
+  // Publish is already committed. A failed warm-up must not mark it as failed.
+  await refreshEventSnapshots().catch(error => console.warn("[events] snapshot refresh failed", error.message));
   return { inserted: normalized.length, startDate, endDate, dryRun: false };
 }
 
