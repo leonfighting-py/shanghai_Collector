@@ -77,6 +77,8 @@ Page({
   foldedByDate: {},
   // 每个日期分组距页面顶部的距离（px），滚动时用来判断当前滚到哪一天
   dayTops: [],
+  // 屏幕宽度（px），在 measureNav 中缓存，避免 onPageScroll 每次滚动重复同步读系统信息
+  windowWidth: 375,
 
   onLoad(options) {
     // 从朋友圈 / 会话分享链接进来时带上关键词，落地即还原筛选结果
@@ -103,6 +105,9 @@ Page({
   measureNav() {
     try {
       const info = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
+      if (info && Number.isFinite(info.windowWidth) && info.windowWidth > 0) {
+        this.windowWidth = info.windowWidth;
+      }
       const statusBarHeight = info.statusBarHeight || 20;
       const menu = wx.getMenuButtonBoundingClientRect ? wx.getMenuButtonBoundingClientRect() : null;
       const navHeight = menu && menu.bottom ? menu.bottom + (menu.top - statusBarHeight) : statusBarHeight + 44;
@@ -114,7 +119,7 @@ Page({
 
   onPageScroll(event) {
     // 封面高 744rpx，滚过大半后切到实色标题栏。只在状态翻转时 setData
-    const threshold = (wx.getWindowInfo ? wx.getWindowInfo().windowWidth : 375) * 0.75;
+    const threshold = (this.windowWidth || 375) * 0.75;
     const navSolid = event.scrollTop > threshold;
     this.syncActiveDate(event.scrollTop);
     if (navSolid === this.data.navSolid) return;

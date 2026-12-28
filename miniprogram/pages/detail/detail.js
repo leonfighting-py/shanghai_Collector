@@ -7,11 +7,59 @@ const registration = require("../../utils/registration.js");
 const reminders = require("../../utils/reminders.js");
 const subscribe = require("../../utils/subscribe.js");
 
+function toFinitePrice(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return null;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function formatPriceValue(amount) {
+  return Number.isInteger(amount) ? String(amount) : String(Number(amount.toFixed(2)));
+}
+
+// 票价文案（与 Web 端 src/lib/event-format.js 的 formatEventPrice 同口径）：
+// 仅 is_free === true 显示「免费」；非免费场景单值或区间上限为 0 时返回空串不渲染
+function formatPrice(event) {
+  if (!event || typeof event !== "object") return "";
+  if (event.is_free === true) return "免费";
+  const min = toFinitePrice(event.price_min);
+  const max = toFinitePrice(event.price_max);
+  if (min === null && max === null) return "";
+  if (min !== null && max !== null) {
+    const low = Math.min(min, max);
+    const high = Math.max(min, max);
+    if (high === 0) return "";
+    return low === high ? `¥${formatPriceValue(low)}` : `¥${formatPriceValue(low)}–¥${formatPriceValue(high)}`;
+  }
+  const single = min !== null ? min : max;
+  return single === 0 ? "" : `¥${formatPriceValue(single)}`;
+}
+
+// 归一化人群标签（与 Web 端 formatEventAudience 同口径）：去首尾空格、滤空并去重，避免 wx:key="*this" 冲突
+function formatAudience(audience) {
+  if (!Array.isArray(audience)) return [];
+  const seen = new Set();
+  const labels = [];
+  for (const item of audience) {
+    if (typeof item !== "string") continue;
+    const text = item.trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    labels.push(text);
+  }
+  return labels;
+}
+
 Page({
   data: {
     event: null,
     period: "",
     periodNote: "",
+    address: "",
+    priceLabel: "",
+    audienceList: [],
     favorited: false,
     imageFailed: false,
     sourceList: [],
@@ -64,6 +112,8 @@ Page({
     if (!event || !event.title) return;
     const target = registration.resolveRegistration(event.signup_url);
     const multiDay = agenda.isMultiDay(event);
+    const address = typeof event.address === "string" ? event.address.trim() : "";
+    const audienceList = formatAudience(event.audience);
     this.setData({
       event,
       // 跨天活动突出「档期」：主行写区间和天数，副行写首日几点开始
@@ -71,6 +121,9 @@ Page({
         ? `${agenda.dotDate(agenda.startDay(event))} — ${agenda.dotDate(agenda.endDay(event))}（共 ${agenda.spanDays(event)} 天）`
         : format.eventPeriod(event),
       periodNote: multiDay ? `首日 ${format.eventDate(event.start_time)} ${format.eventTime(event.start_time)} 开始` : "",
+      address,
+      priceLabel: formatPrice(event),
+      audienceList,
       favorited: favorites.isFavorite(event),
       sourceList: Array.isArray(event.sources) ? event.sources : [],
       targetPlatform: target.type === "miniprogram" ? target.name : "",
@@ -105,6 +158,16 @@ Page({
 
   onSignup() {
     registration.openRegistration(this.data.event.signup_url);
+  },
+
+  // 地址点击直接复制，方便粘到地图 App 导航
+  onCopyAddress() {
+    const address = this.data.address;
+    if (!address) return;
+    wx.setClipboardData({
+      data: address,
+      success: () => wx.showToast({ title: "地址已复制", icon: "success" }),
+    });
   },
 
   // 源链接无法在小程序内打开，提供复制入口

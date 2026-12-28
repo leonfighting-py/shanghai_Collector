@@ -8,7 +8,7 @@
   />
 
   <view class="main">
-    <view class="category">{{event.category}}</view>
+    <view class="category">{{event.category}}{{event.district ? ' · ' + event.district : ''}}</view>
     <view class="title serif">{{event.title}}</view>
 
     <view class="info">
@@ -21,7 +21,29 @@
       </view>
       <view class="info-row">
         <view class="info-label">场馆</view>
-        <view class="info-value">{{event.venue}}</view>
+        <view class="info-value">
+          <text>{{event.venue}}</text>
+          <text wx:if="{{event.district}}" class="venue-district">{{event.district}}</text>
+        </view>
+      </view>
+      <view wx:if="{{address}}" class="info-row info-row-tap" bindtap="onCopyAddress">
+        <view class="info-label">地址</view>
+        <view class="info-value info-value-copy">
+          <text class="address-text">{{address}}</text>
+          <text class="copy-hint">复制</text>
+        </view>
+      </view>
+      <view wx:if="{{priceLabel}}" class="info-row">
+        <view class="info-label">票价</view>
+        <view class="info-value">
+          <text class="{{event.is_free === true ? 'price-free' : ''}}">{{priceLabel}}</text>
+        </view>
+      </view>
+      <view wx:if="{{audienceList.length}}" class="info-row">
+        <view class="info-label">适合</view>
+        <view class="info-value audience-list">
+          <text wx:for="{{audienceList}}" wx:key="*this" class="audience-tag">{{item}}</text>
+        </view>
       </view>
       <view class="info-row">
         <view class="info-label">来源</view>

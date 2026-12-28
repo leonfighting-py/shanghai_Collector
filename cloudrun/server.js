@@ -22,7 +22,18 @@ const PUBLIC_FIELDS = [
   // slug 是派生字段（filterPublishableEvents 里算的），但它要进 URL 与提醒记录，
   // 所以必须出现在对外的 DTO 里
   "slug",
+  // 字段补齐（docs/plans/2026-10-12-event-facets-backfill.md）：抓不到就是 null，不猜
+  "address",
+  "price_min",
+  "price_max",
+  "is_free",
+  "audience",
 ];
+
+// 与 src/lib/event-snapshots.js 的 VERSION 保持一致
+const SNAPSHOT_VERSION = 1;
+// 表 / schema / 只读权限尚未就绪时降级回原查询（兼容滚动部署与旧库）
+const SNAPSHOT_UNAVAILABLE_CODES = new Set(["42P01", "3F000", "42501"]);
 
 function toPublicEvent(event) {
   const publicEvent = {};
@@ -57,10 +68,21 @@ const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: databaseSsl(process.env.DATABASE_URL || ""),
   max: 5,
+  connectionTimeoutMillis: 8000,
+  idleTimeoutMillis: 10000,
+  query_timeout: 20000,
 });
+// 空闲连接被对端断开时不要让进程崩掉（pg-pool 不会替我们兜这个）
+pool.on("error", (error) => console.error("pool idle error:", error));
 
 function toIso(value) {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function toNullableNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
 }
 
 function rowToEvent(row) {
@@ -68,6 +90,9 @@ function rowToEvent(row) {
     ...row,
     start_time: toIso(row.start_time),
     end_time: row.end_time ? toIso(row.end_time) : null,
+    // pg 把 numeric 读成字符串；null 要留成 null（Number(null) 会变 0，等于凭空说「免费」）
+    price_min: toNullableNumber(row.price_min),
+    price_max: toNullableNumber(row.price_max),
   };
 }
 
@@ -82,8 +107,20 @@ function buildEventWindowWhereSql(startParam, endParam) {
   )`;
 }
 
-async function listEvents({ week, category, search } = {}) {
+async function listEvents({ week, category, search } = {}, queryFn = (sql, params) => pool.query(sql, params)) {
   const { startDate, endDate } = toShanghaiDayWindow(week || new Date());
+
+  // 与 src/lib/repository.js 一致：SQL 在去重之前执行 category/search 过滤，
+  // 绝不从已合并快照派生筛选结果；仅无过滤条件时优先读取预计算快照。
+  if (!category && !search) {
+    try {
+      const cached = await readSnapshot(queryFn, { startDate, endDate });
+      if (cached) return cached;
+    } catch (error) {
+      if (!error || !SNAPSHOT_UNAVAILABLE_CODES.has(error.code)) throw error;
+      console.warn("[events] snapshot unavailable", error.code);
+    }
+  }
 
   const params = [`${startDate}T00:00:00+08:00`, `${endDate}T23:59:59+08:00`];
   const filters = [buildEventWindowWhereSql("$1", "$2")];
@@ -98,13 +135,14 @@ async function listEvents({ week, category, search } = {}) {
     filters.push(`(title ilike $${params.length} or venue ilike $${params.length} or summary ilike $${params.length})`);
   }
 
-  const result = await pool.query(
+  const result = await queryFn(
     `
       select title, start_time, end_time, venue, category, signup_url, source_name,
-             source_url, dedupe_key, sources, summary, image_url
+             source_url, dedupe_key, sources, summary, image_url,
+             district, address, price_min, price_max, is_free, audience
       from events
       where ${filters.join(" and ")}
-      order by start_time asc, title asc
+      order by start_time asc, title asc, id asc
     `,
     params,
   );
@@ -112,6 +150,24 @@ async function listEvents({ week, category, search } = {}) {
   // 读路径复用规则去重（过滤不可发布条目 + 合并软重复），与 Next.js 版行为一致
   const { events } = await dedupeEvents(result.rows.map(rowToEvent));
   return events;
+}
+
+// 与 src/lib/event-snapshots.js 的 readSnapshot 语义一致：
+// 在数据库内按顺序比对窗口内每行的 id:xmin，命中则直接拿预计算去重后的整批 JSON。
+async function readSnapshot(queryFn, { startDate, endDate }) {
+  const where = buildEventWindowWhereSql("$2", "$3");
+  const result = await queryFn(
+    `
+      select payload from collector_cache.windows
+      where anchor = $1::date and format_version = $4 and revision = (
+        select string_agg(id::text || ':' || xmin::text, ',' order by start_time, title, id)
+        from events where ${where}
+      )
+    `,
+    [startDate, `${startDate}T00:00:00+08:00`, `${endDate}T23:59:59+08:00`, SNAPSHOT_VERSION],
+  );
+  const events = result.rows[0]?.payload;
+  return Array.isArray(events) ? events : null;
 }
 
 function validateParams({ week, category, search }) {
@@ -154,6 +210,29 @@ app.get("/api/events", async (req, res) => {
   }
 });
 
+// 按 slug 取单条（与云函数 action: "get" 语义一致：slug 为派生字段，只能在当前窗口内查找）
+app.get("/api/events/:slug", async (req, res) => {
+  const slug = typeof req.params.slug === "string" ? req.params.slug.trim() : "";
+  if (!slug) {
+    res.status(400).json({ error: "slug required" });
+    return;
+  }
+
+  try {
+    const events = await listEvents({});
+    const found = events.map(toPublicEvent).find((item) => item.slug === slug);
+    if (!found) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.set("Cache-Control", "public, max-age=3600, stale-while-revalidate=21600");
+    res.json({ event: found });
+  } catch (error) {
+    console.error("getEventBySlug failed:", error);
+    res.status(500).json({ error: "internal error" });
+  }
+});
+
 app.get("/api/health", async (req, res) => {
   try {
     await pool.query("select 1");
@@ -165,7 +244,10 @@ app.get("/api/health", async (req, res) => {
 });
 
 app.get("/", (req, res) => {
-  res.json({ name: "shanghai-weekly-events cloudrun service", endpoints: ["/api/events", "/api/health"] });
+  res.json({
+    name: "shanghai-weekly-events cloudrun service",
+    endpoints: ["/api/events", "/api/events/:slug", "/api/health"],
+  });
 });
 
 // 兜底诊断路由：任何未匹配的路径都会回显「实际收到的 path / 请求头 / 本容器标识」。
@@ -189,7 +271,7 @@ app.use((req, res) => {
     path: req.path,
     original_url: req.originalUrl,
     received_service_header: req.get("X-WX-SERVICE") || null,
-    endpoints: ["/api/events", "/api/health"],
+    endpoints: ["/api/events", "/api/events/:slug", "/api/health"],
   });
 });
 
