@@ -12,6 +12,8 @@ npm run dev
 
 没有 `DATABASE_URL` 时，首页会展示内置样例数据。接入 Supabase Postgres 后，运行 `npm run collect` 写入真实活动。
 
+提交代码前可运行 `npm run lint`（校验全仓 JS/MJS 语法、`public/` 静态资源单文件 5 MB 体积上限与误提交目录）与 `npm test`；PR 合入前 CI 会自动执行这两项检查。
+
 ## 环境变量
 
 | 变量               | 必须   | 说明                                                |

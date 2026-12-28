@@ -21,6 +21,7 @@
     "build:cloudflare": "opennextjs-cloudflare build",
     "preview:cloudflare": "opennextjs-cloudflare preview",
     "deploy:cloudflare": "opennextjs-cloudflare deploy",
+    "lint": "node scripts/lint-check.mjs",
     "test": "node --test",
     "venues:geocode": "node scripts/geocode-venues.mjs",
     "poster": "node scripts/render-issue-poster.mjs"

@@ -26,3 +26,6 @@ supabase/.temp/
 
 # 海报渲染产物（CI 渲染后传 Release，不进仓库）
 out/
+
+# 本地深度调研产物（与线上代码无关，体积大，不进仓库）
+deep-research-reports/

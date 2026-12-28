@@ -20,9 +20,5 @@ mkdirSync('public/media', { recursive: true });
 run(['-loop','1','-framerate',String(fps),'-i','public/images/shanghai-radar-cover.jpg',
   '-f','lavfi','-i',`nullsrc=s=384x256:r=${fps}:d=${duration}`,'-f','lavfi','-i',`nullsrc=s=384x256:r=${fps}:d=${duration}`,'-t',String(duration),'-filter_complex',filter,'-map','[out]','-an','-c:v','libx264','-crf','21','-preset','medium',
   '-movflags','+faststart','public/media/shanghai-radar-loop.next.mp4']);
-run(['-i','public/media/shanghai-radar-loop.next.mp4','-filter_complex',
-  '[0:v]fps=12,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle',
-  '-loop','0','public/media/shanghai-radar-loop.next.gif']);
 
 renameSync('public/media/shanghai-radar-loop.next.mp4', 'public/media/shanghai-radar-loop.mp4');
-renameSync('public/media/shanghai-radar-loop.next.gif', 'public/media/shanghai-radar-loop.gif');
