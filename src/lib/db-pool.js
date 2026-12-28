@@ -28,6 +28,31 @@ export const DB_IDLE_TIMEOUT_MS = 10_000;
 // TCP keepalive：默认关闭，死对端只能靠应用层超时发现。10 秒起探，配合上面的查询超时。
 export const DB_KEEPALIVE_INITIAL_DELAY_MS = 10_000;
 
+// 线上 Cloudflare Workers / Hyperdrive 读路径快速失败策略：
+// 后台采集脚本容忍 ~4.6 分钟的 8 次长退避，但 Web/API 请求挂住数分钟会导致 Worker 超时与连接耗尽，
+// 因此 Hyperdrive 路径收紧连接/查询超时并只做 1 次快速重试（共 2 次尝试）。
+export const HYPERDRIVE_RETRY_ATTEMPTS = 2;
+export const HYPERDRIVE_RETRY_BACKOFF_MS = [300];
+export const HYPERDRIVE_CONNECT_TIMEOUT_MS = 5_000;
+export const HYPERDRIVE_QUERY_TIMEOUT_MS = 8_000;
+
+export function getDbPolicy(config) {
+  if (config?.isHyperdrive || config?.maxUses === 1) {
+    return {
+      attempts: HYPERDRIVE_RETRY_ATTEMPTS,
+      backoff: HYPERDRIVE_RETRY_BACKOFF_MS,
+      connectionTimeoutMillis: HYPERDRIVE_CONNECT_TIMEOUT_MS,
+      query_timeout: HYPERDRIVE_QUERY_TIMEOUT_MS,
+    };
+  }
+  return {
+    attempts: DB_RETRY_ATTEMPTS,
+    backoff: DB_RETRY_BACKOFF_MS,
+    connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
+    query_timeout: DB_QUERY_TIMEOUT_MS,
+  };
+}
+
 // 「连接没了」而不是「SQL 有问题」的错误集合。SQL 报错（如 42601 语法错）不该重试。
 const CONNECTION_ERROR_CODES = new Set([
   "ECONNRESET",
@@ -49,10 +74,117 @@ export function isRetryableConnectionError(error) {
   return CONNECTION_ERROR_PATTERN.test(String(error.message || ""));
 }
 
+const WRITE_KEYWORD_PATTERN =
+  /\b(insert|update|delete|merge|create|alter|drop|truncate|grant|revoke|copy|call|do|lock|vacuum|reindex|cluster|refresh)\b/i;
+
+// 剥离 SQL 注释、单/双引号内容及 PostgreSQL 美元引号字符串，避免把字面量或注释里的词误判为写语句，
+// 也避免把带前导注释或写操作 CTE（WITH ... INSERT/UPDATE/DELETE）的语句误判为只读。
+function stripSqlCommentsAndLiterals(sql) {
+  let out = "";
+  let i = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    // 行注释 -- ...
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+
+    // 块注释 /* ... */（支持 PostgreSQL 嵌套块注释）
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      out += " ";
+      continue;
+    }
+
+    // 单引号字符串（含 E'...' 反斜杠转义与 '' 双写转义）
+    if (ch === "'" || ((ch === "e" || ch === "E") && next === "'" && (i === 0 || !/[a-zA-Z0-9_$]/.test(sql[i - 1])))) {
+      const isEscapeString = ch === "e" || ch === "E";
+      i += isEscapeString ? 2 : 1;
+      while (i < len) {
+        if (isEscapeString && sql[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+      continue;
+    }
+
+    // 双引号标识符 "..."
+    if (ch === '"') {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += ' "" ';
+      continue;
+    }
+
+    // PostgreSQL 美元引号字符串 $$...$$ 或 $tag$...$tag$（不把 $1 参数占位符当美元引号）
+    if (ch === "$") {
+      const tagMatch = /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$/.exec(sql.slice(i));
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIndex = sql.indexOf(tag, i + tag.length);
+        i = endIndex === -1 ? len : endIndex + tag.length;
+        out += " '' ";
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 // 只有只读语句允许在「语句已经发出之后」重试 —— 写语句此时无法判断服务端是否已经执行，
 // 重试可能写出重复行，所以宁可让它失败。
 export function isReadOnlyStatement(sqlText) {
-  return /^\s*(select|with|show|explain|values)\b/i.test(String(sqlText ?? ""));
+  const cleaned = stripSqlCommentsAndLiterals(String(sqlText ?? "")).trim().replace(/;+\s*$/, "");
+  if (!cleaned) return false;
+  // 多条语句拼在一起时保守按非只读处理（例如 "select 1; delete from ..."）
+  if (cleaned.includes(";")) return false;
+  if (!/^(select|with|show|explain|values)\b/i.test(cleaned)) return false;
+  if (WRITE_KEYWORD_PATTERN.test(cleaned)) return false;
+  return true;
 }
 
 function sleep(ms) {
@@ -123,6 +255,7 @@ export function getDatabaseConfig(env = process.env) {
       return {
         connectionString: cfEnv.HYPERDRIVE.connectionString,
         maxUses: 1,
+        isHyperdrive: true,
       };
     }
   } catch {
@@ -134,6 +267,7 @@ export function getDatabaseConfig(env = process.env) {
   return {
     connectionString: env.DATABASE_URL,
     ssl: databaseSsl(env.DATABASE_URL),
+    isHyperdrive: false,
   };
 }
 
@@ -201,12 +335,13 @@ export async function runStatementWithRetry(pool, sqlText, params = [], options 
 
 function getLocalPool(config) {
   if (!runQuery.localPool) {
+    const policy = getDbPolicy(config);
     runQuery.localPool = new pg.Pool({
       connectionString: config.connectionString,
       ssl: config.ssl,
-      connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
+      connectionTimeoutMillis: policy.connectionTimeoutMillis,
       idleTimeoutMillis: DB_IDLE_TIMEOUT_MS,
-      query_timeout: DB_QUERY_TIMEOUT_MS,
+      query_timeout: policy.query_timeout,
       keepAlive: true,
       keepAliveInitialDelayMillis: DB_KEEPALIVE_INITIAL_DELAY_MS,
     });
@@ -221,23 +356,32 @@ export async function runQuery(sqlText, params = [], env = process.env) {
     throw new Error("DATABASE_URL is required");
   }
 
-  if (config.maxUses === 1) {
-    // Hyperdrive：每次调用新建一个 maxUses:1 的池，用完即关。
+  const policy = getDbPolicy(config);
+
+  if (config.isHyperdrive || config.maxUses === 1) {
+    // Hyperdrive：每次调用新建一个 maxUses:1 的池，用完即关；走快速失败策略避免线上读挂起数分钟。
     const pool = new pg.Pool({
       connectionString: config.connectionString,
       ssl: config.ssl,
       maxUses: 1,
-      connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
+      connectionTimeoutMillis: policy.connectionTimeoutMillis,
+      query_timeout: policy.query_timeout,
     });
     attachPoolErrorLogger(pool, "（Hyperdrive）");
     try {
-      return await runStatementWithRetry(pool, sqlText, params);
+      return await runStatementWithRetry(pool, sqlText, params, {
+        attempts: policy.attempts,
+        backoff: policy.backoff,
+      });
     } finally {
       await pool.end().catch(() => {});
     }
   }
 
-  return runStatementWithRetry(getLocalPool(config), sqlText, params);
+  return runStatementWithRetry(getLocalPool(config), sqlText, params, {
+    attempts: policy.attempts,
+    backoff: policy.backoff,
+  });
 }
 
 /**
@@ -253,33 +397,40 @@ export async function runTransaction(statements, env = process.env) {
     throw new Error("DATABASE_URL is required");
   }
 
+  const policy = getDbPolicy(config);
   const pool = new pg.Pool({
     connectionString: config.connectionString,
     ssl: config.ssl,
     max: 1,
-    connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
-    query_timeout: DB_QUERY_TIMEOUT_MS,
+    connectionTimeoutMillis: policy.connectionTimeoutMillis,
+    query_timeout: policy.query_timeout,
     keepAlive: true,
     keepAliveInitialDelayMillis: DB_KEEPALIVE_INITIAL_DELAY_MS,
   });
   attachPoolErrorLogger(pool, "（事务）");
 
-  const client = await acquireWithRetry(pool);
-  const detachGuard = attachCheckoutErrorGuard(client, "（事务）");
   try {
-    await client.query("begin");
-    const results = [];
-    for (const statement of statements) {
-      results.push(await client.query(statement.sql, statement.params || []));
+    const client = await acquireWithRetry(pool, {
+      attempts: policy.attempts,
+      backoff: policy.backoff,
+    });
+    const detachGuard = attachCheckoutErrorGuard(client, "（事务）");
+    try {
+      await client.query("begin");
+      const results = [];
+      for (const statement of statements) {
+        results.push(await client.query(statement.sql, statement.params || []));
+      }
+      await client.query("commit");
+      return results;
+    } catch (error) {
+      await client.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+      detachGuard();
     }
-    await client.query("commit");
-    return results;
-  } catch (error) {
-    await client.query("rollback").catch(() => {});
-    throw error;
   } finally {
-    client.release();
-    detachGuard();
     await pool.end().catch(() => {});
   }
 }

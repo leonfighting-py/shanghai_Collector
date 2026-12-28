@@ -19,6 +19,7 @@ import {
 } from "./publish-guard.js";
 import {
   finishCollectionRun,
+  indexRawEventIds,
   insertRawEvents,
   listEvents,
   publishEvents,
@@ -209,10 +210,13 @@ export async function runCollectJob() {
     fellBack
       ? { events: previousEvents, protectedCategories: [] }
       : applyCategoryDropProtection(offsite.events, previousEvents);  const protectedEvents = dropProtection.events;
+  const rawEventsInput = result.rawEvents || result.events;
   // 阶段：写原始表
   const rawResult = await timed("raw_insert", () =>
-    insertRawEvents(result.rawEvents || result.events, { runId: run.id }),
+    insertRawEvents(rawEventsInput, { runId: run.id }),
   );
+  // 仅按 dedupe_key 为每条活动关联它自己的 raw_events.id，避免整批数千个 id 复制进每一行 events
+  const rawEventIdsByKey = indexRawEventIds(rawEventsInput, rawResult.rawEventIds);
 
   // 发布守门：新数据量相对已发布数据暴跌时拒绝覆盖，保留旧数据
   const guardConfig = getPublishGuardConfig();
@@ -224,7 +228,7 @@ export async function runCollectJob() {
   const publishResult = await timed("publish", () =>
     !fellBack && guard.allowed
       ? publishEvents(protectedEvents, {
-          rawEventIds: rawResult.rawEventIds,
+          rawEventIds: rawEventIdsByKey,
           dedupeProvider: dedupeProvider(),
         })
       : { inserted: previousEvents.length },

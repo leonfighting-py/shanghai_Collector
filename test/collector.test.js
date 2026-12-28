@@ -306,3 +306,173 @@ test("retired off-domain sources are excluded from the active seed set", () => {
     "通知公告类栏目应仍有保留，靠 NEWS_TITLE_PATTERNS 做标题级剔除",
   );
 });
+
+test("collector 滑动窗口 worker pool：单个慢源不阻塞后续快源启动（消除队头阻塞）", async () => {
+  const timeline = [];
+  let running = 0;
+  let maxRunning = 0;
+
+  const makeSource = (name, delayMs) => ({
+    name,
+    url: `https://${name}.test/list`,
+    category: "线下活动",
+    parser: async () => {
+      running += 1;
+      maxRunning = Math.max(maxRunning, running);
+      timeline.push(`start:${name}`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      timeline.push(`end:${name}`);
+      running -= 1;
+      return [];
+    },
+  });
+
+  // 并发度为 2：第 0 个是 180ms 慢源，后面紧跟 3 个 15ms 快源。
+  // 旧固定分片（Promise.all(chunk)）会让 fast2 / fast3 干等 slow 结束才开始；
+  // 滑动窗口下 fast1 完成后立刻顶上 fast2、fast3，三者都在 slow 结束前完成。
+  await collectEventsFromSources({
+    sources: [
+      makeSource("slow", 180),
+      makeSource("fast1", 15),
+      makeSource("fast2", 15),
+      makeSource("fast3", 15),
+    ],
+    fetchHtml: async () => "<html></html>",
+    now: "2026-05-22T08:00:00+08:00",
+    concurrency: 2,
+    hostMinIntervalMs: 0,
+    respectRobots: false,
+  });
+
+  assert.equal(maxRunning, 2);
+  assert.ok(
+    timeline.indexOf("end:fast2") < timeline.indexOf("end:slow"),
+    `fast2 应在 slow 结束前完成，实际时序：${timeline.join(" -> ")}`,
+  );
+  assert.ok(
+    timeline.indexOf("end:fast3") < timeline.indexOf("end:slow"),
+    `fast3 应在 slow 结束前完成，实际时序：${timeline.join(" -> ")}`,
+  );
+});
+
+test("collector 源级超时通过 AbortController 中止在途列表页、详情页与 JSON 请求", async () => {
+  const receivedSignals = [];
+  let listAborted = false;
+  let detailAborted = false;
+  let jsonAborted = false;
+
+  const hangingFetchHtml = (url, options) => {
+    receivedSignals.push({ url, signal: options?.signal });
+    if (url.endsWith("/hang-list")) {
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            listAborted = true;
+            reject(options.signal.reason);
+          },
+          { once: true },
+        );
+      });
+    }
+    if (url.endsWith("/hang-detail")) {
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            detailAborted = true;
+            reject(options.signal.reason);
+          },
+          { once: true },
+        );
+      });
+    }
+    return Promise.resolve("<html>ok</html>");
+  };
+
+  const hangingFetchJson = (url, options) => {
+    receivedSignals.push({ url, signal: options?.signal });
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener(
+        "abort",
+        () => {
+          jsonAborted = true;
+          reject(options.signal.reason);
+        },
+        { once: true },
+      );
+    });
+  };
+
+  const result = await collectEventsFromSources({
+    sources: [
+      {
+        name: "HangList",
+        url: "https://a.test/hang-list",
+        category: "展览",
+        timeoutMs: 40,
+        parser: () => [],
+      },
+      {
+        name: "HangDetail",
+        url: "https://b.test/list",
+        category: "展览",
+        timeoutMs: 40,
+        parser: async (_html, _source, { fetchHtml }) => {
+          await fetchHtml("https://b.test/hang-detail");
+          return [];
+        },
+      },
+      {
+        name: "HangJson",
+        url: "https://c.test/list",
+        category: "展览",
+        timeoutMs: 40,
+        parser: async (_html, _source, { fetchJson }) => {
+          await fetchJson("https://c.test/api.json");
+          return [];
+        },
+      },
+    ],
+    fetchHtml: hangingFetchHtml,
+    fetchJson: hangingFetchJson,
+    now: "2026-05-22T08:00:00+08:00",
+    concurrency: 3,
+    hostMinIntervalMs: 0,
+    respectRobots: false,
+  });
+
+  assert.equal(result.failures.length, 3);
+  assert.deepEqual(
+    result.failures.map((f) => f.source),
+    ["HangList", "HangDetail", "HangJson"],
+    "failures 应保持原信源顺序",
+  );
+  assert.ok(result.failures.every((f) => f.kind === "timeout"));
+  assert.equal(listAborted, true, "列表页请求应在超时时收到 abort");
+  assert.equal(detailAborted, true, "详情页请求应在超时时收到 abort");
+  assert.equal(jsonAborted, true, "JSON 请求应在超时时收到 abort");
+  assert.ok(receivedSignals.every((item) => item.signal instanceof AbortSignal));
+});
+
+test("hostThrottle: 排队或等待间隔期间被 signal 中止时不执行任务且不影响后续请求", async () => {
+  const schedule = createHostThrottle({ minIntervalMs: 200 });
+  const controller = new AbortController();
+  let abortedTaskRan = false;
+
+  const p1 = schedule("https://q.test/1", async () => "first");
+  const p2 = schedule(
+    "https://q.test/2",
+    async () => {
+      abortedTaskRan = true;
+      return "second";
+    },
+    { signal: controller.signal },
+  );
+  setTimeout(() => controller.abort(new Error("aborted in throttle")), 20);
+
+  assert.equal(await p1, "first");
+  await assert.rejects(() => p2, /aborted in throttle/);
+  assert.equal(abortedTaskRan, false, "被中止的排队请求不应再真正发出");
+  assert.equal(await schedule("https://q.test/3", async () => "third"), "third");
+});

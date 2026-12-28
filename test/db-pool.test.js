@@ -1,10 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { registerHooks } from "node:module";
 
 import {
+  DB_CONNECT_TIMEOUT_MS,
+  DB_QUERY_TIMEOUT_MS,
   DB_RETRY_ATTEMPTS,
+  DB_RETRY_BACKOFF_MS,
+  HYPERDRIVE_CONNECT_TIMEOUT_MS,
+  HYPERDRIVE_QUERY_TIMEOUT_MS,
+  HYPERDRIVE_RETRY_ATTEMPTS,
+  HYPERDRIVE_RETRY_BACKOFF_MS,
   acquireWithRetry,
+  getDbPolicy,
   isReadOnlyStatement,
   isRetryableConnectionError,
   runQuery,
@@ -226,4 +235,146 @@ test("租用结束后不在连接上留下 error 监听", async () => {
 test("缺 DATABASE_URL 时 runQuery / runTransaction 仍然直接抛错", async () => {
   await assert.rejects(() => runQuery("select 1", [], {}), /DATABASE_URL is required/);
   await assert.rejects(() => runTransaction([], {}), /DATABASE_URL is required/);
+});
+
+test("只读语句判定：写操作 CTE、多语句与锁写语句均不能误判为只读", () => {
+  assert.equal(isReadOnlyStatement("WITH deleted AS (DELETE FROM events RETURNING id) SELECT * FROM deleted"), false);
+  assert.equal(isReadOnlyStatement("WITH inserted AS (INSERT INTO events (title) VALUES ('a') RETURNING id) SELECT * FROM inserted"), false);
+  assert.equal(isReadOnlyStatement("WITH updated AS (UPDATE events SET venue = 'x' RETURNING id) SELECT * FROM updated"), false);
+  assert.equal(isReadOnlyStatement("WITH x AS (SELECT 1) INSERT INTO raw_events(title) SELECT 'a' FROM x"), false);
+  assert.equal(isReadOnlyStatement("WITH x AS (SELECT 1) UPDATE events SET venue = 'a' FROM x"), false);
+  assert.equal(isReadOnlyStatement("WITH x AS (SELECT 1) DELETE FROM events USING x"), false);
+  assert.equal(isReadOnlyStatement("WITH x AS (SELECT 1) MERGE INTO events USING x ON false WHEN MATCHED THEN DELETE"), false);
+  assert.equal(isReadOnlyStatement("SELECT 1; DELETE FROM events"), false);
+  assert.equal(isReadOnlyStatement("EXPLAIN ANALYZE DELETE FROM events"), false);
+  assert.equal(isReadOnlyStatement("SELECT * FROM events FOR UPDATE"), false);
+  assert.equal(isReadOnlyStatement("-- select 1\nDELETE FROM events"), false);
+  assert.equal(isReadOnlyStatement(""), false);
+  assert.equal(isReadOnlyStatement(null), false);
+});
+
+test("只读语句判定：注释、字符串字面量与含 update/create 子串的列名不误伤正常只读查询", () => {
+  assert.equal(isReadOnlyStatement("/* delete from events */ SELECT title, updated_at, created_at FROM events;"), true);
+  assert.equal(isReadOnlyStatement("SELECT title FROM events WHERE title = 'insert update delete'"), true);
+  assert.equal(isReadOnlyStatement("WITH x AS (SELECT 'delete' AS op) SELECT * FROM x"), true);
+  assert.equal(isReadOnlyStatement("SELECT $$insert into events$$, $1::text"), true);
+  assert.equal(isReadOnlyStatement('SELECT "delete", "update" FROM events -- update note'), true);
+});
+
+test("写操作 CTE 在发语句后断连不重试", async () => {
+  const pool = scriptedPool([{ queryError: connectionError() }, { result: { rows: [] } }]);
+
+  await assert.rejects(
+    () =>
+      runStatementWithRetry(
+        pool,
+        "WITH d AS (DELETE FROM events WHERE id = $1 RETURNING id) SELECT * FROM d",
+        [1],
+        silent,
+      ),
+    /Connection terminated unexpectedly/,
+  );
+  assert.equal(pool.state.connects, 1);
+});
+
+test("Hyperdrive 与本地采集路径区分重试与超时策略", () => {
+  const hyperdrivePolicy = getDbPolicy({ connectionString: "postgres://hd", maxUses: 1, isHyperdrive: true });
+  assert.deepEqual(hyperdrivePolicy, {
+    attempts: HYPERDRIVE_RETRY_ATTEMPTS,
+    backoff: HYPERDRIVE_RETRY_BACKOFF_MS,
+    connectionTimeoutMillis: HYPERDRIVE_CONNECT_TIMEOUT_MS,
+    query_timeout: HYPERDRIVE_QUERY_TIMEOUT_MS,
+  });
+  assert.equal(hyperdrivePolicy.attempts, 2);
+  assert.deepEqual(hyperdrivePolicy.backoff, [300]);
+  assert.equal(hyperdrivePolicy.connectionTimeoutMillis, 5_000);
+  assert.equal(hyperdrivePolicy.query_timeout, 8_000);
+
+  const localPolicy = getDbPolicy({ connectionString: "postgres://local", isHyperdrive: false });
+  assert.deepEqual(localPolicy, {
+    attempts: DB_RETRY_ATTEMPTS,
+    backoff: DB_RETRY_BACKOFF_MS,
+    connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
+    query_timeout: DB_QUERY_TIMEOUT_MS,
+  });
+  assert.equal(localPolicy.attempts, 8);
+});
+
+test("Hyperdrive 读路径 runQuery 使用快速失败连接/查询超时与 2 次尝试上限", async (t) => {
+  const poolConfigs = [];
+  let connectCalls = 0;
+  let endedCount = 0;
+
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  t.after(() => {
+    console.error = originalConsoleError;
+  });
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "@opennextjs/cloudflare") {
+        return { url: "mock://cloudflare-context", shortCircuit: true };
+      }
+      if (specifier === "pg") {
+        return { url: "mock://pg-hyperdrive", shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "mock://cloudflare-context") {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            export function getCloudflareContext() {
+              return { env: { HYPERDRIVE: { connectionString: "postgres://hyperdrive.internal/db" } } };
+            }
+          `,
+        };
+      }
+      if (url === "mock://pg-hyperdrive") {
+        globalThis.__hdTestState = { poolConfigs, incConnect: () => (connectCalls += 1), incEnd: () => (endedCount += 1) };
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            import { EventEmitter } from "node:events";
+            class MockPool extends EventEmitter {
+              constructor(cfg) {
+                super();
+                globalThis.__hdTestState.poolConfigs.push(cfg);
+              }
+              async connect() {
+                globalThis.__hdTestState.incConnect();
+                throw new Error("Connection terminated unexpectedly");
+              }
+              async end() {
+                globalThis.__hdTestState.incEnd();
+              }
+            }
+            export default { Pool: MockPool };
+          `,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  t.after(() => {
+    hooks.deregister();
+    delete globalThis.__hdTestState;
+  });
+
+  const dbPoolMod = await import(`../src/lib/db-pool.js?hyperdrive-test=${Date.now()}`);
+  const cfg = dbPoolMod.getDatabaseConfig({});
+  assert.equal(cfg.isHyperdrive, true);
+  assert.equal(cfg.maxUses, 1);
+
+  await assert.rejects(() => dbPoolMod.runQuery("select 1", [], {}), /Connection terminated unexpectedly/);
+  assert.equal(poolConfigs.length, 1);
+  assert.equal(poolConfigs[0].maxUses, 1);
+  assert.equal(poolConfigs[0].connectionTimeoutMillis, HYPERDRIVE_CONNECT_TIMEOUT_MS);
+  assert.equal(poolConfigs[0].query_timeout, HYPERDRIVE_QUERY_TIMEOUT_MS);
+  assert.equal(connectCalls, HYPERDRIVE_RETRY_ATTEMPTS, "Hyperdrive 失败应只尝试 2 次，避免挂起数分钟");
+  assert.equal(endedCount, 1);
 });

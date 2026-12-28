@@ -40,9 +40,20 @@ function isRetryableError(error, status) {
   return false;
 }
 
+function buildAttemptSignal(signal, timeoutMs) {
+  const timeoutSignal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+  if (signal && timeoutSignal) return AbortSignal.any([signal, timeoutSignal]);
+  return signal ?? timeoutSignal;
+}
+
+function abortErrorFrom(signal) {
+  return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
 export async function fetchWithRetry(url, { retries = DEFAULT_RETRY_COUNT, baseDelayMs = DEFAULT_RETRY_BASE_MS, fetchImpl = fetch, sleepImpl = sleep, timeoutMs, signal, ...options } = {}) {
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (signal?.aborted) throw abortErrorFrom(signal);
     let response;
     let status;
     try {
@@ -50,14 +61,15 @@ export async function fetchWithRetry(url, { retries = DEFAULT_RETRY_COUNT, baseD
       // 在循环外建一个再传进来会被三次尝试共享：2026-10-16 实测（嘉定图书馆源）第一次尝试
       // 卡满 undici 的连接超时 10s 后才失败，第二次尝试刚起步 ~1.4s 就被这个共享 signal
       // 中止，报 TimeoutError（不可重试）→ 第三次根本没机会跑，"重试 3 次"退化成 1 次多。
-      // 调用方给了 signal 就照旧当整段操作的预算用（不再叠加 timeoutMs）。
-      const attemptSignal = signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined);
+      // 若调用方同时传了外部 signal（如源级超时）与 timeoutMs，用 AbortSignal.any 合并：
+      // 既保留每次尝试独立的单次超时，也能在外部中止时立即取消在途请求。
+      const attemptSignal = buildAttemptSignal(signal, timeoutMs);
       response = await fetchImpl(url, { ...options, signal: attemptSignal });
       status = response.status;
     } catch (error) {
       lastError = error;
-      if (attempt < retries && isRetryableError(error)) {
-        await sleepImpl(baseDelayMs * 2 ** attempt + jitter());
+      if (attempt < retries && !signal?.aborted && isRetryableError(error)) {
+        await sleepImpl(baseDelayMs * 2 ** attempt + jitter(), signal);
         continue;
       }
       throw error;
@@ -65,15 +77,28 @@ export async function fetchWithRetry(url, { retries = DEFAULT_RETRY_COUNT, baseD
     if (response.ok || !isRetryableError(null, status) || attempt === retries) {
       return response;
     }
+    if (signal?.aborted) throw abortErrorFrom(signal);
     await response.text().catch(() => {});
     lastError = new Error(`HTTP ${status}`);
-    await sleepImpl(baseDelayMs * 2 ** attempt + jitter());
+    await sleepImpl(baseDelayMs * 2 ** attempt + jitter(), signal);
   }
   throw lastError;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(abortErrorFrom(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortErrorFrom(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function jitter() {
@@ -113,24 +138,30 @@ export function decodeHtmlBytes(bytes, contentType = "") {
 // （见 proxy-registry.js）；没注入时 resolveDispatcher 返回 undefined，行为与改造前完全一致。
 // ⚠️ 这里不能直接 import undici：本文件也会被 Cloudflare Workers 的页面构建打包。
 
-export async function defaultFetchHtml(url) {
+export async function defaultFetchHtml(url, options = {}) {
+  const { signal, timeoutMs = DEFAULT_TIMEOUT_MS, headers, ...rest } = options || {};
   const response = await fetchWithRetry(url, {
-    retries: DEFAULT_RETRY_COUNT,
-    headers: headersFor(url),
-    timeoutMs: DEFAULT_TIMEOUT_MS,
-    dispatcher: resolveDispatcher(url),
-    next: { revalidate: 3600 },
+    ...rest,
+    retries: rest.retries ?? DEFAULT_RETRY_COUNT,
+    headers: headers ? { ...headersFor(url), ...headers } : headersFor(url),
+    timeoutMs,
+    signal,
+    dispatcher: rest.dispatcher ?? resolveDispatcher(url),
+    next: rest.next ?? { revalidate: 3600 },
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return decodeHtmlBytes(new Uint8Array(await response.arrayBuffer()), response.headers.get("content-type"));
 }
 
-export async function defaultFetchJson(url) {
+export async function defaultFetchJson(url, options = {}) {
+  const { signal, timeoutMs = DEFAULT_TIMEOUT_MS, headers, ...rest } = options || {};
   const response = await fetchWithRetry(url, {
-    retries: DEFAULT_RETRY_COUNT,
-    headers: headersFor(url),
-    timeoutMs: DEFAULT_TIMEOUT_MS,
-    dispatcher: resolveDispatcher(url),
+    ...rest,
+    retries: rest.retries ?? DEFAULT_RETRY_COUNT,
+    headers: headers ? { ...headersFor(url), ...headers } : headersFor(url),
+    timeoutMs,
+    signal,
+    dispatcher: rest.dispatcher ?? resolveDispatcher(url),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();

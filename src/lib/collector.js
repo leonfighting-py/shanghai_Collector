@@ -4,11 +4,11 @@ import {
   mergeDuplicateEvents,
   toShanghaiDayWindow,
 } from "./events.js";
-import { defaultFetchHtml } from "./fetch-html.js";
+import { defaultFetchHtml, defaultFetchJson } from "./fetch-html.js";
 import { checkRobots } from "./robots.js";
 import { isRelevantPerformance } from "./parsers/shared.js";
 
-export { defaultFetchHtml } from "./fetch-html.js";
+export { defaultFetchHtml, defaultFetchJson } from "./fetch-html.js";
 export { parseJsonLdEvents } from "./parsers/json-ld.js";
 
 // 信源数据（注册表 / 停采清单 / 分级规则）已拆到 ./sources/（2026-11-11 WP1）：
@@ -70,13 +70,31 @@ export function describeError(error) {
   return labels.length ? `${message} (${labels.join(", ")})` : message;
 }
 
+function abortErrorFrom(signal) {
+  return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function attachSignalOption(options, signal) {
+  if (!signal) return options;
+  if (!options || typeof options !== "object") return { signal };
+  if (!options.signal) return { ...options, signal };
+  return { ...options, signal: AbortSignal.any([options.signal, signal]) };
+}
+
 async function withSourceTimeout(task, sourceName, timeoutMs) {
+  const controller = new AbortController();
   let timer;
   try {
     return await Promise.race([
-      task(),
+      task(controller.signal),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${sourceName} timed out after ${timeoutMs / 1000}s`)), timeoutMs);
+        timer = setTimeout(() => {
+          const timeoutError = new Error(`${sourceName} timed out after ${timeoutMs / 1000}s`);
+          // 先 settle Promise.race 保证对外错误口径稳定为 "${sourceName} timed out after Ns"，
+          // 同拍立即 abort 底层请求与重试/限速等待，避免孤儿请求继续占连接或阻塞主机队列。
+          reject(timeoutError);
+          controller.abort(timeoutError);
+        }, timeoutMs);
       }),
     ]);
   } finally {
@@ -107,8 +125,20 @@ const DEFAULT_HOST_MIN_INTERVAL_MS =
 const SOURCE_TIMEOUT_MS = 45_000;
 const THROTTLED_SOURCE_TIMEOUT_MS = 90_000;
 
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepMs(ms, signal) {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(abortErrorFrom(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortErrorFrom(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -120,7 +150,9 @@ export function createHostThrottle({ minIntervalMs = DEFAULT_HOST_MIN_INTERVAL_M
   const tails = new Map();
   const finishedAt = new Map();
 
-  return function schedule(url, task) {
+  return function schedule(url, task, { signal } = {}) {
+    if (signal?.aborted) return Promise.reject(abortErrorFrom(signal));
+
     let host;
     try {
       host = new URL(url).hostname.replace(/^www\./, "").toLowerCase();
@@ -130,9 +162,13 @@ export function createHostThrottle({ minIntervalMs = DEFAULT_HOST_MIN_INTERVAL_M
 
     const previous = tails.get(host) ?? Promise.resolve();
     const result = previous.then(async () => {
+      if (signal?.aborted) throw abortErrorFrom(signal);
       const waitUntil = (finishedAt.get(host) ?? 0) + minIntervalMs;
       const wait = waitUntil - Date.now();
-      if (wait > 0) await sleepImpl(wait);
+      if (wait > 0) {
+        await sleepImpl(wait, signal);
+        if (signal?.aborted) throw abortErrorFrom(signal);
+      }
       try {
         return await task();
       } finally {
@@ -151,6 +187,7 @@ export async function collectEventsFromSources({
   previousEvents = [],
   extraEvents = [],
   fetchHtml = defaultFetchHtml,
+  fetchJson = defaultFetchJson,
   now = new Date(),
   concurrency = DEFAULT_CONCURRENCY,
   hostMinIntervalMs = DEFAULT_HOST_MIN_INTERVAL_MS,
@@ -162,7 +199,10 @@ export async function collectEventsFromSources({
   const robotsSkipped = [];
 
   const throttle = createHostThrottle({ minIntervalMs: hostMinIntervalMs });
-  const fetchWithHostLimit = (url, ...rest) => throttle(url, () => fetchHtml(url, ...rest));
+  const fetchWithHostLimit = (url, options, ...rest) =>
+    throttle(url, () => fetchHtml(url, options, ...rest), { signal: options?.signal });
+  const fetchJsonWithHostLimit = (url, options, ...rest) =>
+    throttle(url, () => fetchJson(url, options, ...rest), { signal: options?.signal });
   const sourceTimeoutMs = hostMinIntervalMs > 0 ? THROTTLED_SOURCE_TIMEOUT_MS : SOURCE_TIMEOUT_MS;
 
   const collectOne = async (source) => {
@@ -184,9 +224,19 @@ export async function collectEventsFromSources({
     }
     try {
       const parsed = await withSourceTimeout(
-        async () => {
-          const html = await fetchWithHostLimit(source.url);
-          return source.parser(html, source, { fetchHtml: fetchWithHostLimit, now, window: { startDate, endDate, days } });
+        async (signal) => {
+          const sourceFetchHtml = (url, options, ...rest) =>
+            fetchWithHostLimit(url, attachSignalOption(options, signal), ...rest);
+          const sourceFetchJson = (url, options, ...rest) =>
+            fetchJsonWithHostLimit(url, attachSignalOption(options, signal), ...rest);
+          const html = await sourceFetchHtml(source.url);
+          return source.parser(html, source, {
+            fetchHtml: sourceFetchHtml,
+            fetchJson: sourceFetchJson,
+            signal,
+            now,
+            window: { startDate, endDate, days },
+          });
         },
         source.name,
         source.timeoutMs || sourceTimeoutMs,
@@ -206,15 +256,28 @@ export async function collectEventsFromSources({
     }
   };
 
-  const limit = Math.max(1, concurrency);
-  for (let index = 0; index < sources.length; index += limit) {
-    const chunk = sources.slice(index, index + limit);
-    const outcomes = await Promise.all(chunk.map(collectOne));
-    for (const outcome of outcomes) {
-      if (outcome.failure) failures.push(outcome.failure);
-      else if (outcome.skipped) robotsSkipped.push(outcome.skipped);
-      else collected.push(...outcome.events);
+  // 滑动窗口 worker pool：任一并发槽完成后立即拉取下一个信源，消除固定切片里单个慢源造成的队头阻塞；
+  // 结果按原信源下标归位后再汇总，保持 failures / collected 顺序稳定。
+  const limit = Math.max(1, Math.min(Math.floor(Number(concurrency) || 1), sources.length || 1));
+  const outcomes = new Array(sources.length);
+  let nextIndex = 0;
+
+  const worker = async () => {
+    while (nextIndex < sources.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      outcomes[current] = await collectOne(sources[current]);
     }
+  };
+
+  if (sources.length > 0) {
+    await Promise.all(Array.from({ length: limit }, worker));
+  }
+
+  for (const outcome of outcomes) {
+    if (outcome.failure) failures.push(outcome.failure);
+    else if (outcome.skipped) robotsSkipped.push(outcome.skipped);
+    else collected.push(...outcome.events);
   }
 
   // 境外源（offshore.yml 预先采好、以 artifact 交过来）在这里并入同一批：

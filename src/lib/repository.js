@@ -1,6 +1,12 @@
 import { getDatabaseConfig, runQuery, runTransaction } from "./db-pool.js";
 import { dedupeEvents } from "./dedupe.js";
-import { filterPublishableEvents, isInDateRange, mergeDuplicateEvents, toShanghaiDayWindow } from "./events.js";
+import {
+  buildDedupeKey,
+  filterPublishableEvents,
+  isInDateRange,
+  mergeDuplicateEvents,
+  toShanghaiDayWindow,
+} from "./events.js";
 import { SNAPSHOT_SCHEMA, readSnapshot, warmSnapshots } from "./event-snapshots.js";
 import { SAMPLE_EVENTS } from "./sample-events.js";
 
@@ -219,6 +225,19 @@ export const EVENT_UPSERT_COLUMNS = [
 
 const JSONB_UPSERT_COLUMNS = new Set(["sources", "raw_event_ids", "audience", "facet_provenance"]);
 
+// 批量写入分块上限：防止单条 SQL 数组参数或单次跨境报文过大（参考 readDetailCache 的 500 上限，
+// 写入载荷单行含 jsonb/text 更大，取 300 兼顾往返次数与单批体量）。
+export const BATCH_WRITE_CHUNK_SIZE = 300;
+
+// unnest 批量写入时的 PostgreSQL 数组类型映射（未列出的列均为 text[]；jsonb 列先以 text[] 传入再在 select 端 ::jsonb）。
+const EVENT_UPSERT_ARRAY_TYPES = {
+  start_time: "timestamptz[]",
+  end_time: "timestamptz[]",
+  price_min: "numeric[]",
+  price_max: "numeric[]",
+  is_free: "boolean[]",
+};
+
 /** 冲突更新时不动 dedupe_key（它是冲突目标），其余列照抄 excluded */
 const UPSERT_SKIP_UPDATE = new Set(["dedupe_key"]);
 
@@ -241,6 +260,74 @@ export function buildEventUpsertSql() {
       `;
 }
 
+export function buildEventBatchUpsertSql() {
+  const columns = EVENT_UPSERT_COLUMNS.join(", ");
+  const selectExprs = EVENT_UPSERT_COLUMNS.map((column) =>
+    JSONB_UPSERT_COLUMNS.has(column) ? `t.${column}::jsonb` : `t.${column}`,
+  ).join(", ");
+  const unnestArgs = EVENT_UPSERT_COLUMNS.map((column, index) => {
+    const arrayType = EVENT_UPSERT_ARRAY_TYPES[column] || "text[]";
+    return `$${index + 1}::${arrayType}`;
+  }).join(", ");
+  const updates = EVENT_UPSERT_COLUMNS.filter((column) => !UPSERT_SKIP_UPDATE.has(column))
+    .map((column) => `${column} = excluded.${column}`)
+    .concat("updated_at = now()")
+    .join(",\n            ");
+
+  return `
+          insert into events (${columns}, updated_at)
+          select ${selectExprs}, now()
+          from unnest(${unnestArgs}) as t(${columns})
+          on conflict (dedupe_key) do update set
+            ${updates}
+      `;
+}
+
+/**
+ * 将一批 raw_events 与其插入返回的主键列表按 dedupe_key 建立映射，
+ * 供发布阶段为每条活动仅关联其自身的 raw_event_ids（不再整批全量复制）。
+ */
+export function indexRawEventIds(rawEvents, rawEventIds) {
+  const byKey = new Map();
+  if (!Array.isArray(rawEvents) || !Array.isArray(rawEventIds)) return byKey;
+  const count = Math.min(rawEvents.length, rawEventIds.length);
+  for (let i = 0; i < count; i += 1) {
+    const event = rawEvents[i];
+    const id = rawEventIds[i];
+    if (!event || id === undefined || id === null) continue;
+    const key = event.dedupe_key || buildDedupeKey(event);
+    if (!key) continue;
+    let list = byKey.get(key);
+    if (!list) {
+      list = [];
+      byKey.set(key, list);
+    }
+    if (!list.includes(id)) list.push(id);
+  }
+  return byKey;
+}
+
+/**
+ * 为单条待发布活动解析应落库的 raw_event_ids：
+ * - 若传入按 dedupe_key 索引的 Map 或普通对象映射，仅取该活动对应的 id 列表；
+ * - 若调用方误传了整批数组（历史 rawResult.rawEventIds 形态），绝不整批复制写进每一行，
+ *   改为取活动自身携带的 raw_event_ids 或空数组 []，避免 events 表写入膨胀。
+ */
+export function resolveEventRawEventIds(event, rawEventIds) {
+  if (rawEventIds instanceof Map) {
+    const key = event?.dedupe_key || buildDedupeKey(event || {});
+    const matched = key ? rawEventIds.get(key) : null;
+    return Array.isArray(matched) ? matched : [];
+  }
+  if (rawEventIds && typeof rawEventIds === "object" && !Array.isArray(rawEventIds)) {
+    const key = event?.dedupe_key || buildDedupeKey(event || {});
+    const matched = key ? rawEventIds[key] : null;
+    return Array.isArray(matched) ? matched : [];
+  }
+  if (Array.isArray(event?.raw_event_ids)) return event.raw_event_ids;
+  return [];
+}
+
 /** 与 buildEventUpsertSql 的列顺序严格对应：测试里会核对两者长度 */
 export function buildEventUpsertParams(event, rawEventIds, dedupeProvider) {
   return EVENT_UPSERT_COLUMNS.map((column) => {
@@ -251,7 +338,14 @@ export function buildEventUpsertParams(event, rawEventIds, dedupeProvider) {
       return fromLlm ? event.district : null;
     }
     if (column === "sources") return JSON.stringify(event.sources || []);
-    if (column === "raw_event_ids") return JSON.stringify(rawEventIds);
+    if (column === "raw_event_ids") {
+      const ids = Array.isArray(rawEventIds)
+        ? rawEventIds
+        : Array.isArray(event?.raw_event_ids)
+          ? event.raw_event_ids
+          : [];
+      return JSON.stringify(ids);
+    }
     if (column === "dedupe_provider") return dedupeProvider;
     if (column === "summary") return event.summary || "";
     if (column === "audience") return JSON.stringify(event.audience || []);
@@ -265,32 +359,85 @@ export function buildEventUpsertParams(event, rawEventIds, dedupeProvider) {
   });
 }
 
+/** 将一批活动参数按列转置，供 buildEventBatchUpsertSql 的 unnest(...) 使用 */
+export function buildEventBatchUpsertParams(events, rawEventIds, dedupeProvider) {
+  const rows = events.map((event) =>
+    buildEventUpsertParams(event, resolveEventRawEventIds(event, rawEventIds), dedupeProvider),
+  );
+  return EVENT_UPSERT_COLUMNS.map((_, colIndex) => rows.map((row) => row[colIndex]));
+}
+
+// 默认表锁超时：即使调用方（采集/清理任务）未显式传 lockTimeoutMs，也不无限排队等表锁，
+// 避免 ALTER TABLE 排在长读后面把线上普通读一起堵住。
+export const DEFAULT_SCHEMA_LOCK_TIMEOUT_MS = 5_000;
+
+// 进程级缓存：同一个 DATABASE_URL 在一次采集进程内只跑一次 DDL，
+// 避免 upsertSourceConfigs / startCollectionRun / insertRawEvents / replaceWeekEvents 重复加表锁。
+const ensuredSchemaByUrl = new Map();
+const ensuringSchemaByUrl = new Map();
+
+export function resetEnsureSchemaCache() {
+  ensuredSchemaByUrl.clear();
+  ensuringSchemaByUrl.clear();
+}
+
 /**
  * 建表 + 补列。
  *
- * lockTimeoutMs：只给部署前迁移用。`alter table ... add column if not exists` 即使列已存在
+ * lockTimeoutMs：`alter table ... add column if not exists` 即使列已存在
  * 也要先拿表的排他锁；如果此刻有长读（每天 05:00 UTC 的 pg_dump、采集开头的 listEvents），
  * alter 会排队，而排队中的排他锁会把后面所有普通读一起堵住——首页卡到那条长读结束为止
  * （2026-11-14 本地复现：一条 0.03 秒的读被堵到 5.5 秒）。
- * 传了这个参数就在一个事务里执行，并 `set local lock_timeout`：拿不到锁就报 55P03 放弃（scripts/migrate.mjs 默认 3 秒），
- * 由调用方决定重试还是让部署失败，绝不长时间占着锁队列。`set local` 只在本事务内生效，
- * runTransaction 用独立连接池、用完即关，不会把超时设置漏给别的查询。
- * 采集和清理任务不传，行为与以前一致。
+ * 显式传 lockTimeoutMs（如 scripts/migrate.mjs 默认 3 秒）时每次都会实际执行并在事务内
+ * `set local lock_timeout`：拿不到锁就报 55P03 放弃，由调用方决定重试还是让部署失败，绝不长时间占着锁队列。
+ * 采集和清理任务不传时，默认也带安全锁超时（DEFAULT_SCHEMA_LOCK_TIMEOUT_MS），并在同一进程、同一连接串内
+ * 缓存结果避免一轮采集内重复执行 DDL。`set local` 只在本事务内生效，runTransaction 用独立连接池、
+ * 用完即关，不会把超时设置漏给别的查询。
  */
-export async function ensureSchema({ lockTimeoutMs } = {}) {
-  if (!process.env.DATABASE_URL) return;
-  const statements = [buildSchemaSql(), EVENTS_ADD_COLUMNS_SQL, SNAPSHOT_SCHEMA];
-  if (!lockTimeoutMs) {
-    for (const sql of statements) await query(sql);
-    await grantReaderOnNewTables();
-    return;
+export async function ensureSchema({ lockTimeoutMs, force = false } = {}) {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) return;
+
+  const explicit = lockTimeoutMs !== undefined || force;
+  if (!explicit) {
+    if (ensuredSchemaByUrl.get(dbUrl)) return;
+    const inflight = ensuringSchemaByUrl.get(dbUrl);
+    if (inflight) return inflight;
   }
-  const timeout = Math.max(1, Math.floor(Number(lockTimeoutMs)));
-  await runTransaction([
-    { sql: `set local lock_timeout = ${timeout}` },
-    ...statements.map((sql) => ({ sql })),
-  ]);
-  await grantReaderOnNewTables();
+
+  const parsedTimeout = lockTimeoutMs !== undefined && lockTimeoutMs !== null ? Number(lockTimeoutMs) : NaN;
+  const effectiveLockTimeoutMs =
+    lockTimeoutMs === 0 || lockTimeoutMs === null
+      ? null
+      : Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? Math.max(1, Math.floor(parsedTimeout))
+        : DEFAULT_SCHEMA_LOCK_TIMEOUT_MS;
+
+  const run = async () => {
+    const statements = [buildSchemaSql(), EVENTS_ADD_COLUMNS_SQL, SNAPSHOT_SCHEMA];
+    if (effectiveLockTimeoutMs) {
+      await runTransaction([
+        { sql: `set local lock_timeout = ${effectiveLockTimeoutMs}` },
+        ...statements.map((sql) => ({ sql })),
+      ]);
+    } else {
+      for (const sql of statements) await query(sql);
+    }
+    await grantReaderOnNewTables();
+    ensuredSchemaByUrl.set(dbUrl, true);
+  };
+
+  if (explicit) {
+    return run();
+  }
+
+  const promise = run().finally(() => {
+    if (ensuringSchemaByUrl.get(dbUrl) === promise) {
+      ensuringSchemaByUrl.delete(dbUrl);
+    }
+  });
+  ensuringSchemaByUrl.set(dbUrl, promise);
+  return promise;
 }
 
 // 新表要单独授权给只读角色，否则线上读不到数据、本地（postgres）却一切正常，很难查。
@@ -308,15 +455,15 @@ async function grantReaderOnNewTables() {
   }
 }
 
-export async function upsertSourceConfigs(sources) {
-  if (!process.env.DATABASE_URL) return { upserted: sources.length, dryRun: true };
-  await ensureSchema();
-
-  for (const source of sources.map(normalizeSourceConfig)) {
-    await query(
-      `
-        insert into source_configs (source_name, category, base_url, parser_type, enabled, crawl_interval, notes, updated_at)
-        values ($1, $2, $3, $4, $5, $6, $7, now())
+export function buildSourceConfigBatchUpsert(configs) {
+  const sql = `
+        insert into source_configs (
+          source_name, category, base_url, parser_type, enabled, crawl_interval, notes, updated_at
+        )
+        select t.source_name, t.category, t.base_url, t.parser_type, t.enabled, t.crawl_interval, t.notes, now()
+        from unnest(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::boolean[], $6::text[], $7::text[]
+        ) as t(source_name, category, base_url, parser_type, enabled, crawl_interval, notes)
         on conflict (source_name) do update set
           category = excluded.category,
           base_url = excluded.base_url,
@@ -325,9 +472,36 @@ export async function upsertSourceConfigs(sources) {
           crawl_interval = excluded.crawl_interval,
           notes = excluded.notes,
           updated_at = now()
-      `,
-      [source.source_name, source.category, source.base_url, source.parser_type, source.enabled, source.crawl_interval, source.notes],
-    );
+      `;
+  const params = [
+    configs.map((source) => source.source_name),
+    configs.map((source) => source.category),
+    configs.map((source) => source.base_url),
+    configs.map((source) => source.parser_type),
+    configs.map((source) => Boolean(source.enabled)),
+    configs.map((source) => source.crawl_interval),
+    configs.map((source) => source.notes),
+  ];
+  return { sql, params };
+}
+
+export async function upsertSourceConfigs(sources) {
+  if (!process.env.DATABASE_URL) return { upserted: sources.length, dryRun: true };
+  await ensureSchema();
+  if (sources.length === 0) return { upserted: 0, dryRun: false };
+
+  // 按 source_name 去重（后写入覆盖前者），避免同一批 unnest 出现重复冲突键触发 PG 21000 错误
+  const deduped = new Map();
+  for (const raw of sources) {
+    const config = normalizeSourceConfig(raw);
+    deduped.set(config.source_name, config);
+  }
+  const uniqueConfigs = [...deduped.values()];
+
+  for (let index = 0; index < uniqueConfigs.length; index += BATCH_WRITE_CHUNK_SIZE) {
+    const chunk = uniqueConfigs.slice(index, index + BATCH_WRITE_CHUNK_SIZE);
+    const { sql, params } = buildSourceConfigBatchUpsert(chunk);
+    await query(sql, params);
   }
 
   return { upserted: sources.length, dryRun: false };
@@ -359,39 +533,54 @@ export async function finishCollectionRun(runId, { status, rawCount, publishedCo
   return { dryRun: false };
 }
 
+export function buildRawEventBatchInsert(events, { runId = null } = {}) {
+  const publishables = events.map((event) =>
+    Boolean(event.title && event.start_time && event.venue && event.signup_url && event.category),
+  );
+  const sql = `
+        insert into raw_events (
+          run_id, title, start_time, end_time, venue, category, signup_url,
+          source_name, source_url, raw_payload, publishable, rejection_reason, image_url
+        )
+        select $1::bigint, t.title, t.start_time, t.end_time, t.venue, t.category, t.signup_url,
+               t.source_name, t.source_url, t.raw_payload::jsonb, t.publishable, t.rejection_reason, t.image_url
+        from unnest(
+          $2::text[], $3::timestamptz[], $4::timestamptz[], $5::text[], $6::text[], $7::text[],
+          $8::text[], $9::text[], $10::text[], $11::boolean[], $12::text[], $13::text[]
+        ) as t(
+          title, start_time, end_time, venue, category, signup_url,
+          source_name, source_url, raw_payload, publishable, rejection_reason, image_url
+        )
+        returning id
+      `;
+  const params = [
+    runId,
+    events.map((event) => event.title || null),
+    events.map((event) => event.start_time || null),
+    events.map((event) => event.end_time || null),
+    events.map((event) => event.venue || null),
+    events.map((event) => event.category || null),
+    events.map((event) => event.signup_url || null),
+    events.map((event) => event.source_name),
+    events.map((event) => event.source_url),
+    events.map((event) => JSON.stringify(event)),
+    publishables,
+    publishables.map((ok) => (ok ? null : "missing_required_fields")),
+    events.map((event) => event.image_url || null),
+  ];
+  return { sql, params };
+}
+
 export async function insertRawEvents(events, { runId = null } = {}) {
   if (!process.env.DATABASE_URL) return { inserted: events.length, dryRun: true, rawEventIds: [] };
   await ensureSchema();
   const rawEventIds = [];
 
-  for (const event of events) {
-    const publishable = Boolean(event.title && event.start_time && event.venue && event.signup_url && event.category);
-    const result = await query(
-      `
-        insert into raw_events (
-          run_id, title, start_time, end_time, venue, category, signup_url,
-          source_name, source_url, raw_payload, publishable, rejection_reason, image_url
-        )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13)
-        returning id
-      `,
-      [
-        runId,
-        event.title || null,
-        event.start_time || null,
-        event.end_time || null,
-        event.venue || null,
-        event.category || null,
-        event.signup_url || null,
-        event.source_name,
-        event.source_url,
-        JSON.stringify(event),
-        publishable,
-        publishable ? null : "missing_required_fields",
-        event.image_url || null,
-      ],
-    );
-    rawEventIds.push(result.rows[0].id);
+  for (let index = 0; index < events.length; index += BATCH_WRITE_CHUNK_SIZE) {
+    const chunk = events.slice(index, index + BATCH_WRITE_CHUNK_SIZE);
+    const { sql, params } = buildRawEventBatchInsert(chunk, { runId });
+    const result = await query(sql, params);
+    for (const row of result.rows) rawEventIds.push(row.id);
   }
 
   return { inserted: events.length, dryRun: false, rawEventIds };
@@ -480,16 +669,23 @@ export async function replaceWeekEvents(events, { week = new Date(), rawEventIds
 
   await ensureSchema();
 
+  const batchSql = buildEventBatchUpsertSql();
+  const upsertStatements = [];
+  for (let index = 0; index < normalized.length; index += BATCH_WRITE_CHUNK_SIZE) {
+    const chunk = normalized.slice(index, index + BATCH_WRITE_CHUNK_SIZE);
+    upsertStatements.push({
+      sql: batchSql,
+      params: buildEventBatchUpsertParams(chunk, rawEventIds, dedupeProvider),
+    });
+  }
+
   // 单连接事务：BEGIN/DELETE/INSERT/COMMIT 必须落在同一连接上才具备原子性
   const statements = [
     {
       sql: `delete from events where ${buildEventWindowWhereSql("$1", "$2")}`,
       params: [`${startDate}T00:00:00+08:00`, `${endDate}T23:59:59+08:00`],
     },
-    ...normalized.map((event) => ({
-      sql: buildEventUpsertSql(),
-      params: buildEventUpsertParams(event, rawEventIds, dedupeProvider),
-    })),
+    ...upsertStatements,
   ];
 
   await runTransaction(statements);

@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { decodeHtmlBytes, defaultFetchHtml, fetchWithRetry, parseContentTypeCharset } from "../src/lib/fetch-html.js";
+import {
+  decodeHtmlBytes,
+  defaultFetchHtml,
+  defaultFetchJson,
+  fetchWithRetry,
+  parseContentTypeCharset,
+} from "../src/lib/fetch-html.js";
 
 const noopSleep = async () => {};
 const okResponse = () => ({ ok: true, status: 200, text: async () => "ok" });
@@ -182,6 +188,137 @@ test("defaultFetchHtml: 按声明编码返回文本（不是 UTF-8 硬解）", a
     const html = await defaultFetchHtml("https://example.test/lecture");
     assert.equal(requested.length, 1);
     assert.equal(html.includes(EXPECTED), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("signal: 同时传外部 signal 与 timeoutMs 时合并中止，外部中止立即取消请求且不重试", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  let seenSignal;
+
+  const fetchImpl = (_url, options) =>
+    new Promise((_resolve, reject) => {
+      calls += 1;
+      seenSignal = options.signal;
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    });
+
+  const startedAt = Date.now();
+  setTimeout(() => controller.abort(new Error("source timed out")), 30);
+
+  await assert.rejects(
+    () =>
+      fetchWithRetry("https://example.test/slow", {
+        fetchImpl,
+        retries: 2,
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      }),
+    /source timed out/,
+  );
+
+  assert.equal(calls, 1, "外部 signal 中止后不应继续重试");
+  assert.equal(seenSignal.aborted, true);
+  assert.ok(Date.now() - startedAt < 500, "外部中止应立即生效，不等 5s 单次超时");
+});
+
+test("signal: 外部 signal 未中止时，合并 timeoutMs 仍为每次重试分配独立 signal", async () => {
+  const controller = new AbortController();
+  const seenSignals = [];
+
+  const response = await fetchWithRetry("https://example.test/retry", {
+    retries: 1,
+    timeoutMs: 500,
+    signal: controller.signal,
+    sleepImpl: noopSleep,
+    fetchImpl: async (_url, options) => {
+      seenSignals.push(options.signal);
+      if (seenSignals.length === 1) throw new TypeError("fetch failed");
+      return okResponse();
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(seenSignals.length, 2);
+  assert.notEqual(seenSignals[0], seenSignals[1]);
+  assert.equal(seenSignals[0].aborted, false);
+  assert.equal(seenSignals[1].aborted, false);
+});
+
+test("signal: 外部 signal 在重试退避期间中止时立即结束等待，已中止的 signal 不发起请求", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort(new Error("already cancelled"));
+  let preCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchWithRetry("https://example.test/pre", {
+        signal: preAborted.signal,
+        fetchImpl: async () => {
+          preCalls += 1;
+          return okResponse();
+        },
+      }),
+    /already cancelled/,
+  );
+  assert.equal(preCalls, 0);
+
+  const controller = new AbortController();
+  let calls = 0;
+  const startedAt = Date.now();
+  setTimeout(() => controller.abort(new Error("cancelled in backoff")), 40);
+
+  await assert.rejects(
+    () =>
+      fetchWithRetry("https://example.test/backoff", {
+        retries: 2,
+        baseDelayMs: 5_000,
+        signal: controller.signal,
+        fetchImpl: async () => {
+          calls += 1;
+          return statusResponse(503);
+        },
+      }),
+    /cancelled in backoff/,
+  );
+
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - startedAt < 500, "退避 sleep 应随外部 signal 立即中断");
+});
+
+test("defaultFetchHtml / defaultFetchJson 支持可选 signal 与 headers 透传，并兼容无 options 调用", async () => {
+  const originalFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    seen.push({ url, options });
+    if (options.signal?.aborted) throw options.signal.reason;
+    if (url.endsWith(".json")) {
+      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+    }
+    return new Response("<p>hi</p>", { headers: { "content-type": "text/html;charset=utf-8" } });
+  };
+
+  try {
+    const controller = new AbortController();
+    const html = await defaultFetchHtml("https://example.test/page", { signal: controller.signal });
+    assert.equal(html, "<p>hi</p>");
+
+    const json = await defaultFetchJson("https://example.test/data.json", {
+      signal: controller.signal,
+      headers: { authorization: "Bearer test-token" },
+    });
+    assert.deepEqual(json, { ok: true });
+    assert.equal(seen[1].options.headers.authorization, "Bearer test-token");
+
+    // 触发外部 abort，已创建的合并 signal 应同步置为 aborted
+    controller.abort(new Error("stop"));
+    assert.equal(seen[0].options.signal.aborted, true);
+    assert.equal(seen[1].options.signal.aborted, true);
+
+    // 兼容旧单参数调用
+    const plainJson = await defaultFetchJson("https://example.test/plain.json");
+    assert.deepEqual(plainJson, { ok: true });
   } finally {
     globalThis.fetch = originalFetch;
   }
