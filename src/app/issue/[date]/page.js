@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 
 import { EventImage } from "../../components/EventImage.js";
 import { formatCardTime } from "../../../lib/agenda.js";
+import { SITE_NAME } from "../../../lib/event-format.js";
 import { getIssue } from "../../../lib/issues.js";
 
 // 归档是快照，内容不会再变；给 1 天缓存
@@ -10,7 +11,7 @@ export const revalidate = 86400;
 export async function generateMetadata({ params }) {
   const { date } = await params;
   return {
-    title: `${date} 期 · 上海活动雷达`,
+    title: `${date} 期 · ${SITE_NAME}`,
     description: `${date} 这一期的活动精选与统计。`,
   };
 }

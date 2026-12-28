@@ -1,9 +1,10 @@
+import { SITE_NAME } from "../lib/event-format.js";
 import { getSiteUrl } from "../lib/site-url.js";
 import "./styles.css";
 
 export const metadata = {
   metadataBase: new URL(getSiteUrl()),
-  title: "上海近两日活动精选",
+  title: SITE_NAME,
   description: "每两日更新上海演出、展览、线下活动和高校公开讲座精选。",
   alternates: {
     types: {

@@ -19,8 +19,23 @@ export async function GET(request, { params }) {
   if (!issue) return new Response("not found", { status: 404 });
 
   const url = `${POSTER_BASE}/issue-poster-${date}/poster-${date}.png`;
-  // 海报一期内不会变；确认资源存在后再重定向，缺图时给 404 而不是让用户看到 GitHub 的报错页
-  const head = await fetch(url, { method: "HEAD" });
+  // 海报一期内不会变；确认资源存在后再重定向，缺图时给 404 而不是让用户看到 GitHub 的报错页；
+  // 上游超时或网络异常时返回 503，避免把上游故障抛成未捕获的 500。
+  let head;
+  try {
+    head = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(5000) });
+  } catch {
+    return new Response("poster upstream unavailable", {
+      status: 503,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+  if (head.status >= 500) {
+    return new Response("poster upstream unavailable", {
+      status: 503,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
   if (!head.ok) {
     return new Response("poster not ready", { status: 404, headers: { "Cache-Control": "no-store" } });
   }

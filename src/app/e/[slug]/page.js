@@ -11,6 +11,13 @@ import {
   isMultiDay,
   spanDays,
 } from "../../../lib/agenda.js";
+import {
+  SITE_NAME,
+  buildEventJsonLd,
+  formatEventAudience,
+  formatEventPrice,
+  serializeJsonLd,
+} from "../../../lib/event-format.js";
 import { safeExternalUrl, toShanghaiDate, toShanghaiWeekRange } from "../../../lib/events.js";
 import { listEvents } from "../../../lib/repository.js";
 import { getSiteUrl } from "../../../lib/site-url.js";
@@ -37,7 +44,7 @@ export async function generateMetadata({ params }) {
 
   if (!event) {
     return {
-      title: "活动已结束 · 上海近两日活动精选",
+      title: `活动已结束 · ${SITE_NAME}`,
       description: "这场活动已经结束或已移出当前两周窗口，回到首页看本周还有哪些活动。",
       alternates: { canonical: `${base}/` },
       robots: { index: false, follow: true },
@@ -57,7 +64,7 @@ export async function generateMetadata({ params }) {
       title: event.title,
       description,
       url: `${base}/e/${event.slug}`,
-      siteName: "上海近两日活动精选",
+      siteName: SITE_NAME,
       locale: "zh_CN",
       ...(cover ? { images: [{ url: cover }] } : {}),
     },
@@ -77,6 +84,9 @@ export default async function EventDetail({ params }) {
   const signup = safeExternalUrl(event.signup_url);
   // 单日活动的时间已经在标题下面那行说完了，这里只给长档期补「进行到第几天 / 还剩几天」
   const progress = formatProgress(event);
+  const address = String(event.address || "").trim();
+  const priceLabel = formatEventPrice(event);
+  const audience = formatEventAudience(event.audience);
 
   return (
     <main className="sheet detail">
@@ -110,10 +120,34 @@ export default async function EventDetail({ params }) {
                 {event.district ? <small>{event.district}</small> : null}
               </dd>
             </div>
+            {address ? (
+              <div>
+                <dt>地址</dt>
+                <dd className="detail-address">{address}</dd>
+              </div>
+            ) : null}
             {progress ? (
               <div>
                 <dt>档期</dt>
                 <dd>{progress}</dd>
+              </div>
+            ) : null}
+            {priceLabel ? (
+              <div>
+                <dt>票价</dt>
+                <dd className={`detail-price${event.is_free === true ? " is-free" : ""}`}>{priceLabel}</dd>
+              </div>
+            ) : null}
+            {audience.length > 0 ? (
+              <div>
+                <dt>适合人群</dt>
+                <dd className="detail-tags">
+                  {audience.map((label) => (
+                    <span className="detail-tag" key={label}>
+                      {label}
+                    </span>
+                  ))}
+                </dd>
               </div>
             ) : null}
             <div>
@@ -164,7 +198,7 @@ export default async function EventDetail({ params }) {
       {/* JSON-LD：让搜索结果能出活动富卡片。只放页面上也有的字段，不补编造的开始/结束。 */}
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(buildJsonLd(event, base)) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(buildEventJsonLd(event, base)) }}
       />
     </main>
   );
@@ -261,27 +295,4 @@ function pickRelated(events, event, predicate) {
 function usableCover(url) {
   const text = String(url || "").trim();
   return /^https?:\/\//i.test(text) ? text : "";
-}
-
-function buildJsonLd(event, base) {
-  const url = `${base}/e/${event.slug}`;
-  const cover = usableCover(event.image_url);
-  return {
-    "@context": "https://schema.org",
-    "@type": "Event",
-    name: event.title,
-    startDate: event.start_time,
-    ...(event.end_time ? { endDate: event.end_time } : {}),
-    eventStatus: "https://schema.org/EventScheduled",
-    eventAttendanceMode: "https://schema.org/OfflineEventAttendanceMode",
-    location: {
-      "@type": "Place",
-      name: event.venue,
-      ...(event.district ? { address: { "@type": "PostalAddress", addressLocality: "上海", streetAddress: event.district } } : {}),
-    },
-    ...(cover ? { image: [cover] } : {}),
-    ...(event.summary ? { description: event.summary } : {}),
-    url,
-    ...(safeExternalUrl(event.signup_url) !== "#" ? { offers: { "@type": "Offer", url: event.signup_url } } : {}),
-  };
 }

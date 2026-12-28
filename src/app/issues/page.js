@@ -1,3 +1,4 @@
+import { SITE_NAME } from "../../lib/event-format.js";
 import { listIssues } from "../../lib/issues.js";
 
 // 列表随每轮采集增加一条。用 force-dynamic 而不是 ISR：
@@ -5,7 +6,7 @@ import { listIssues } from "../../lib/issues.js";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "往期 · 上海活动雷达",
+  title: `往期 · ${SITE_NAME}`,
   description: "每两日一期的活动精选归档，按日期倒序。",
 };
 

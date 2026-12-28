@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   buildAgenda,
@@ -14,6 +14,7 @@ import {
 } from "../../lib/agenda.js";
 import { CATEGORIES, safeExternalUrl } from "../../lib/events.js";
 import { districtOptions, matchesClassification, subcategoryOptions } from "../../lib/event-classify.js";
+import { formatEventPrice } from "../../lib/event-format.js";
 import { buildListParam } from "../../lib/favorite-list.js";
 import { matchesScene } from "../../lib/scenes.js";
 import { VenueMap } from "./VenueMap.js";
@@ -23,6 +24,8 @@ import { useFavorites } from "./useFavorites.js";
 /** 每天默认展开的「当天开始 / 结束」行数，其余折叠到「展开当日其余」 */
 const DAY_ROW_LIMIT = 5;
 const RAIL_LIMIT = 14;
+/** URL 同步防抖（ms）：避免输入搜索词时每个按键都高频写 History API */
+const URL_SYNC_DEBOUNCE_MS = 200;
 
 /**
  * 首页主体：「正在进行」海报栏 + 吸顶筛选条 + 按天分组的日程表。
@@ -48,6 +51,8 @@ export function EventBrowser({
   const [subcategory, setSubcategory] = useState(initialSubcategory);
   const [district, setDistrict] = useState(initialDistrict);
   const [search, setSearch] = useState(initialSearch);
+  // 输入框保持即时回显，列表与地图过滤走延迟值，减少连续键入时的卡顿
+  const deferredSearch = useDeferredValue(search);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   // 场景卡（今晚 / 周末 / 免费 / 雨天室内 / 带娃）：与类目、区域是 AND 关系
   const [scene, setScene] = useState(initialScene);
@@ -98,21 +103,28 @@ export function EventBrowser({
     setDistrict("");
   };
 
-  // 把筛选状态写回地址栏，方便分享；不走路由跳转，避免重新请求
+  // 把筛选状态写回地址栏，方便分享；不走路由跳转，避免重新请求，并做 200ms 防抖
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (category) params.set("category", category);
-    else params.delete("category");
-    if (subcategory) params.set("sub", subcategory);
-    else params.delete("sub");
-    if (district) params.set("area", district);
-    else params.delete("area");
-    if (search.trim()) params.set("search", search.trim());
-    else params.delete("search");
-    if (scene) params.set("scene", scene);
-    else params.delete("scene");
-    const query = params.toString();
-    window.history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams(window.location.search);
+      if (category) params.set("category", category);
+      else params.delete("category");
+      if (subcategory) params.set("sub", subcategory);
+      else params.delete("sub");
+      if (district) params.set("area", district);
+      else params.delete("area");
+      if (search.trim()) params.set("search", search.trim());
+      else params.delete("search");
+      if (scene) params.set("scene", scene);
+      else params.delete("scene");
+      const query = params.toString();
+      const nextUrl = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+      const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, "", nextUrl);
+      }
+    }, URL_SYNC_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
   }, [category, subcategory, district, search, scene]);
 
   const categoryCounts = useMemo(() => {
@@ -132,13 +144,13 @@ export function EventBrowser({
         return false;
       }
       if (onlyFavorites && !favorites.includes(event.slug)) return false;
-      const keyword = search.trim().toLowerCase();
+      const keyword = deferredSearch.trim().toLowerCase();
       if (!keyword) return true;
       return [event.title, event.venue, event.summary, event.source_name].some((text) =>
         String(text || "").toLowerCase().includes(keyword),
       );
     },
-    [scene, sceneRef, category, subcategory, district, onlyFavorites, favorites, search],
+    [scene, sceneRef, category, subcategory, district, onlyFavorites, favorites, deferredSearch],
   );
 
   const filtered = useMemo(
@@ -697,6 +709,7 @@ export function EventBrowser({
 
 function AgendaRow({ event, kind, date, favorite, onToggleFavorite }) {
   const source = formatSourceLabel(event);
+  const price = formatEventPrice(event);
   const range =
     kind === "run"
       ? `至 ${formatDotDate(eventEndDay(event))} · 还剩 ${daysBetween(date, eventEndDay(event))} 天`
@@ -722,9 +735,14 @@ function AgendaRow({ event, kind, date, favorite, onToggleFavorite }) {
           {source ? ` · ${source}` : ""}
         </small>
         {/* 只想跳去报名页的人不必先进详情页 */}
-        <a className="row-go" href={safeExternalUrl(event.signup_url)} target="_blank" rel="noopener noreferrer">
-          去报名 ↗
-        </a>
+        <span className="row-foot">
+          <a className="row-go" href={safeExternalUrl(event.signup_url)} target="_blank" rel="noopener noreferrer">
+            去报名 ↗
+          </a>
+          {price ? (
+            <span className={`row-price${event.is_free === true ? " is-free" : ""}`}>{price}</span>
+          ) : null}
+        </span>
       </span>
       <span className="row-cat">{event.category}</span>
       <span className="row-thumb">
